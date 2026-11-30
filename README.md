@@ -118,7 +118,7 @@ Then execute the command below, and Crawlab Master and Worker Nodes + MongoDB wi
 docker-compose up -d
 ```
 
-For Docker Deployment details, please refer to [relevant documentation](https://docs.crawlab.cn/en/guide/installation/docker.html).
+For Docker Deployment details, please refer to [relevant documentation](https://github.com/crawlab-team/crawlab/blob/v0.6.3/README.md#docker).
 
 
 ## Screenshot
