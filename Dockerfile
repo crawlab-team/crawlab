@@ -1,30 +1,21 @@
-FROM crawlabteam/crawlab-backend:latest AS backend-build
+FROM golang:1.18.10-buster AS backend-build
+WORKDIR /src/backend
+COPY backend/ ./
+COPY .private-community/v0.6.3/core.patch /tmp/core.patch
+RUN set -eux; \
+    module=github.com/crawlab-team/crawlab-core; \
+    version=v0.6.3-0.20230726071808-25ed70356f13; \
+    go mod download "$module@$version"; \
+    cp -R "$(go env GOMODCACHE)/$module@$version" /src/core; \
+    chmod -R u+w /src/core; \
+    git -C /src/core apply --check /tmp/core.patch; \
+    git -C /src/core apply /tmp/core.patch; \
+    go mod edit -replace "$module=/src/core"
+RUN GOGC=50 go test -p 2 github.com/crawlab-team/crawlab-core/controllers -run '^TestGit' -v
+RUN GOGC=50 go build -p 2 -o /out/crawlab .
 
-FROM crawlabteam/crawlab-frontend:latest AS frontend-build
-
-FROM crawlabteam/crawlab-public-plugins:latest AS public-plugins-build
-
-# images
-FROM crawlabteam/crawlab-base:latest
-
-# add files
-COPY ./backend/conf /app/backend/conf
-COPY ./nginx /app/nginx
-COPY ./bin /app/bin
-
-# copy backend files
-RUN mkdir -p /opt/bin
-COPY --from=backend-build /go/bin/crawlab /opt/bin
-RUN cp /opt/bin/crawlab /usr/local/bin/crawlab-server
-
-# copy frontend files
-COPY --from=frontend-build /app/dist /app/dist
-
-# copy public-plugins files
-COPY --from=public-plugins-build /app/plugins /app/plugins
-
-# copy nginx config files
-COPY ./nginx/crawlab.conf /etc/nginx/conf.d
-
-# start backend
-CMD ["/bin/bash", "/app/bin/docker-init.sh"]
+# Carry the published 0.6.3 UI assets and runtime into the candidate image.
+FROM crawlabteam/crawlab@sha256:9dbe97240ba2670ce49fd1be5d557b59653e602d8fa29a71c9e05b26c557193b AS released-runtime
+FROM released-runtime
+COPY --from=backend-build /out/crawlab /opt/bin/crawlab
+COPY --from=backend-build /out/crawlab /usr/local/bin/crawlab-server

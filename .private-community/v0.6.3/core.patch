@@ -1,0 +1,1108 @@
+diff --git a/controllers/binder_json.go b/controllers/binder_json.go
+index 02c1365..df1118f 100644
+--- a/controllers/binder_json.go
++++ b/controllers/binder_json.go
+@@ -67,8 +67,12 @@ func (b *JsonBinder) Bind(c *gin.Context) (res interfaces.Model, err error) {
+ 		err = c.ShouldBindJSON(&m.Plugin)
+ 		return &m.Plugin, nil
+ 	case ControllerIdGit:
+-		err = c.ShouldBindJSON(&m.Git)
+-		return &m.Git, nil
++		var edit gitEdit
++		if err := c.ShouldBindJSON(&edit); err != nil {
++			return nil, err
++		}
++		g, err := edit.newGit()
++		return &g, err
+ 	case ControllerIdRole:
+ 		err = c.ShouldBindJSON(&m.Role)
+ 		return &m.Role, nil
+@@ -132,8 +136,19 @@ func (b *JsonBinder) BindList(c *gin.Context) (res interface{}, err error) {
+ 		err = c.ShouldBindJSON(&m.Plugins)
+ 		return m.Plugins, nil
+ 	case ControllerIdGit:
+-		err = c.ShouldBindJSON(&m.Gits)
+-		return m.Gits, nil
++		var edits []gitEdit
++		if err := c.ShouldBindJSON(&edits); err != nil {
++			return nil, err
++		}
++		gits := make(models.GitList, 0, len(edits))
++		for _, edit := range edits {
++			g, err := edit.newGit()
++			if err != nil {
++				return nil, err
++			}
++			gits = append(gits, g)
++		}
++		return gits, nil
+ 	case ControllerIdRole:
+ 		err = c.ShouldBindJSON(&m.Roles)
+ 		return m.Roles, nil
+diff --git a/controllers/delegate_basic.go b/controllers/delegate_basic.go
+index 6bb4910..e9551e4 100644
+--- a/controllers/delegate_basic.go
++++ b/controllers/delegate_basic.go
+@@ -42,10 +42,16 @@ func (d *BasicControllerDelegate) Get(c *gin.Context) {
+ func (d *BasicControllerDelegate) Post(c *gin.Context) {
+ 	doc, err := NewJsonBinder(d.id).Bind(c)
+ 	if err != nil {
++		if d.id == ControllerIdGit {
++			err = errors.ErrorHttpBadRequest
++		}
+ 		HandleErrorBadRequest(c, err)
+ 		return
+ 	}
+ 	if err := delegate2.NewModelDelegate(doc, GetUserFromContext(c)).Add(); err != nil {
++		if d.id == ControllerIdGit {
++			err = errGitOperation
++		}
+ 		HandleErrorInternalServerError(c, err)
+ 		return
+ 	}
+diff --git a/controllers/delegate_list.go b/controllers/delegate_list.go
+index fb68546..04d996f 100644
+--- a/controllers/delegate_list.go
++++ b/controllers/delegate_list.go
+@@ -72,6 +72,9 @@ func (d *ListControllerDelegate) PostList(c *gin.Context) {
+ 	// bind
+ 	docs, err := NewJsonBinder(d.id).BindList(c)
+ 	if err != nil {
++		if d.id == ControllerIdGit {
++			err = errors.ErrorHttpBadRequest
++		}
+ 		HandleErrorBadRequest(c, err)
+ 		return
+ 	}
+@@ -96,7 +99,9 @@ func (d *ListControllerDelegate) PostList(c *gin.Context) {
+ 				return
+ 			}
+ 			if err := delegate.NewModelDelegate(doc, GetUserFromContext(c)).Add(); err != nil {
+-				_ = trace.TraceError(err)
++				if d.id != ControllerIdGit {
++					_ = trace.TraceError(err)
++				}
+ 				continue
+ 			}
+ 			ids = append(ids, doc.GetId())
+diff --git a/controllers/git.go b/controllers/git.go
+index 128323d..1c3c0b6 100644
+--- a/controllers/git.go
++++ b/controllers/git.go
+@@ -1,3 +1,282 @@
+ package controllers
+ 
++import (
++	"errors"
++	"net/http"
++	"net/url"
++	"strings"
++
++	coreErrors "github.com/crawlab-team/crawlab-core/errors"
++	"github.com/crawlab-team/crawlab-core/interfaces"
++	"github.com/crawlab-team/crawlab-core/models/delegate"
++	"github.com/crawlab-team/crawlab-core/models/models"
++	"github.com/gin-gonic/gin"
++	"go.mongodb.org/mongo-driver/bson"
++	"go.mongodb.org/mongo-driver/bson/primitive"
++	"go.mongodb.org/mongo-driver/mongo"
++)
++
+ var GitController ListController
++
++var errGitOperation = errors.New("git operation failed")
++var errRedactedGitURL = errors.New("URL contains a redacted password; re-enter the URL or the credential")
++
++const gitURLMask = "***"
++
++type gitController struct {
++	*ListControllerDelegate
++	save func(*models.Git, interfaces.User, bson.M) error
++}
++
++func newGitController(svc interfaces.ModelBaseService) *gitController {
++	return &gitController{
++		ListControllerDelegate: NewListControllerDelegate(ControllerIdGit, svc),
++		save: func(next *models.Git, user interfaces.User, match bson.M) error {
++			return delegate.NewModelDelegate(next, user).(*delegate.ModelDelegate).SaveMatching(match)
++		},
++	}
++}
++
++// The legacy API accepts credentials in the password field and in the remote URL.
++// Keep this projection at the HTTP boundary so persistence and worker models keep
++// their original credentials.
++type publicGit struct {
++	Id            primitive.ObjectID `json:"_id"`
++	Url           string             `json:"url"`
++	AuthType      string             `json:"auth_type"`
++	Username      string             `json:"username"`
++	CurrentBranch string             `json:"current_branch"`
++	AutoPull      bool               `json:"auto_pull"`
++	HasSecret     bool               `json:"has_secret"`
++}
++
++func gitResponse(g *models.Git) *publicGit {
++	if g == nil {
++		return nil
++	}
++	prefix, _, rest, hasHTTPUserinfo := splitHTTPUserinfo(g.Url)
++	publicURL := g.Url
++	if hasHTTPUserinfo {
++		publicURL = prefix + gitURLMask + "@" + rest
++	}
++	return &publicGit{
++		Id: g.Id, Url: publicURL, AuthType: g.AuthType,
++		Username: g.Username, CurrentBranch: g.CurrentBranch, AutoPull: g.AutoPull,
++		HasSecret: g.Password != "" || hasHTTPUserinfo || hasEmbeddedGitPassword(g.Url),
++	}
++}
++
++func gitListResponse(gits []models.Git) []*publicGit {
++	if gits == nil {
++		return nil
++	}
++	out := make([]*publicGit, 0, len(gits))
++	for i := range gits {
++		out = append(out, gitResponse(&gits[i]))
++	}
++	return out
++}
++
++func redactGitResponse(data interface{}) interface{} {
++	switch g := data.(type) {
++	case *models.Git:
++		return gitResponse(g)
++	case models.Git:
++		return gitResponse(&g)
++	case *models.GitList:
++		if g == nil {
++			return nil
++		}
++		return gitListResponse(*g)
++	case models.GitList:
++		return gitListResponse(g)
++	case []models.Git:
++		return gitListResponse(g)
++	default:
++		return data
++	}
++}
++
++// Split only the HTTP(S) authority. Reserializing a parsed URL can change
++// bytes outside the userinfo.
++func splitHTTPUserinfo(raw string) (prefix, userinfo, rest string, ok bool) {
++	scheme, afterScheme, found := strings.Cut(raw, "://")
++	if !found {
++		return "", "", "", false
++	}
++	switch strings.ToLower(scheme) {
++	case "http", "https":
++	default:
++		return "", "", "", false
++	}
++	authority := afterScheme
++	if end := strings.IndexAny(authority, "/?#"); end >= 0 {
++		authority = authority[:end]
++	}
++	at := strings.LastIndexByte(authority, '@')
++	if at < 0 {
++		return "", "", "", false
++	}
++	return raw[:len(scheme)+3], authority[:at], afterScheme[at+1:], true
++}
++
++func withoutHTTPUserinfo(raw string) string {
++	if prefix, _, rest, found := splitHTTPUserinfo(raw); found {
++		return prefix + rest
++	}
++	return raw
++}
++
++func hasEmbeddedGitPassword(raw string) bool {
++	if !strings.Contains(raw, "://") {
++		return false
++	}
++	u, err := url.Parse(raw)
++	if err != nil || u.User == nil {
++		return false
++	}
++	_, set := u.User.Password()
++	return set
++}
++
++func (d *gitController) GetList(c *gin.Context) {
++	// Counts and ordering must depend only on public fields.
++	isPublicField := func(key string) bool {
++		switch key {
++		case "_id", "auth_type", "username", "current_branch", "auto_pull":
++			return true
++		default:
++			return false
++		}
++	}
++	for key := range MustGetFilterQuery(c) {
++		if !isPublicField(key) {
++			HandleErrorBadRequest(c, coreErrors.ErrorHttpBadRequest)
++			return
++		}
++	}
++	for _, sort := range MustGetSortOption(c) {
++		if !isPublicField(sort.Key) {
++			HandleErrorBadRequest(c, coreErrors.ErrorHttpBadRequest)
++			return
++		}
++	}
++	d.ListControllerDelegate.GetList(c)
++}
++
++type gitEdit struct {
++	Id            *primitive.ObjectID `json:"_id"`
++	Url           *string             `json:"url"`
++	AuthType      *string             `json:"auth_type"`
++	Username      *string             `json:"username"`
++	CurrentBranch *string             `json:"current_branch"`
++	AutoPull      *bool               `json:"auto_pull"`
++	Secret        string              `json:"secret"`
++	// Existing API clients use password to write the dedicated secret.
++	Password    string `json:"password"`
++	ClearSecret bool   `json:"clear_secret"`
++}
++
++func (e gitEdit) conflictingCredentials() bool {
++	return (e.Secret != "" && e.Password != "") ||
++		(e.ClearSecret && (e.Secret != "" || e.Password != ""))
++}
++
++func (e gitEdit) withStored(stored models.Git) (models.Git, error) {
++	if e.Url != nil {
++		prefix, userinfo, rest, found := splitHTTPUserinfo(*e.Url)
++		if found && userinfo == gitURLMask {
++			// The open form can still echo the mask after rotation or clearing
++			// has removed the original userinfo from the stored URL.
++			if prefix+rest != withoutHTTPUserinfo(stored.Url) {
++				return models.Git{}, errRedactedGitURL
++			}
++		} else {
++			stored.Url = *e.Url
++		}
++	}
++	if e.AuthType != nil {
++		stored.AuthType = *e.AuthType
++	}
++	if e.Username != nil {
++		stored.Username = *e.Username
++	}
++	if e.CurrentBranch != nil {
++		stored.CurrentBranch = *e.CurrentBranch
++	}
++	if e.AutoPull != nil {
++		stored.AutoPull = *e.AutoPull
++	}
++	secret := e.Secret
++	if secret == "" {
++		secret = e.Password
++	}
++	if secret != "" || e.ClearSecret {
++		stored.Password = secret
++		stored.Url = withoutHTTPUserinfo(stored.Url)
++	}
++	return stored, nil
++}
++
++func (e gitEdit) newGit() (models.Git, error) {
++	if e.conflictingCredentials() {
++		return models.Git{}, coreErrors.ErrorHttpBadRequest
++	}
++	g, err := e.withStored(models.Git{})
++	if err != nil {
++		return models.Git{}, err
++	}
++	if e.Id != nil {
++		g.Id = *e.Id
++	}
++	return g, nil
++}
++
++func (d *gitController) Put(c *gin.Context) {
++	id, err := primitive.ObjectIDFromHex(c.Param("id"))
++	var edit gitEdit
++	if err != nil || c.ShouldBindJSON(&edit) != nil || (edit.Id != nil && *edit.Id != id) || edit.conflictingCredentials() {
++		HandleErrorBadRequest(c, coreErrors.ErrorHttpBadRequest)
++		return
++	}
++	doc, err := d.svc.GetById(id)
++	if err == mongo.ErrNoDocuments {
++		HandleErrorNotFound(c, mongo.ErrNoDocuments)
++		return
++	}
++	if err != nil {
++		HandleErrorInternalServerError(c, errGitOperation)
++		return
++	}
++	stored := doc.(*models.Git)
++	next, err := edit.withStored(*stored)
++	if err != nil {
++		HandleErrorBadRequest(c, err)
++		return
++	}
++	// The delegate replaces the record. Match every setting read so a
++	// concurrent update cannot be overwritten by an unrelated partial edit.
++	match := bson.M{}
++	for field, value := range map[string]interface{}{
++		"url": stored.Url, "password": stored.Password,
++		"auth_type": stored.AuthType, "username": stored.Username,
++		"current_branch": stored.CurrentBranch, "auto_pull": stored.AutoPull,
++	} {
++		if value == "" || value == false {
++			// Legacy records may omit fields that decode to their zero value.
++			match[field] = bson.M{"$in": bson.A{value, nil}}
++		} else {
++			match[field] = value
++		}
++	}
++	err = d.save(&next, GetUserFromContext(c), match)
++	if err == mongo.ErrNoDocuments {
++		HandleError(http.StatusConflict, c, errors.New("git settings changed; reload and try again"))
++		return
++	}
++	if err != nil {
++		HandleErrorInternalServerError(c, errGitOperation)
++		return
++	}
++	HandleSuccessWithData(c, &next)
++}
+diff --git a/controllers/git_test.go b/controllers/git_test.go
+new file mode 100644
+index 0000000..3a7c648
+--- /dev/null
++++ b/controllers/git_test.go
+@@ -0,0 +1,390 @@
++package controllers
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"strings"
++	"testing"
++
++	"github.com/crawlab-team/crawlab-core/interfaces"
++	"github.com/crawlab-team/crawlab-core/models/models"
++	"github.com/crawlab-team/crawlab-core/models/service"
++	crawlabMongo "github.com/crawlab-team/crawlab-db/mongo"
++	"github.com/gin-gonic/gin"
++	"github.com/spf13/viper"
++	"go.mongodb.org/mongo-driver/bson"
++	"go.mongodb.org/mongo-driver/bson/primitive"
++	"go.mongodb.org/mongo-driver/mongo"
++)
++
++func TestGitHTTPResponses(t *testing.T) {
++	for _, fixture := range []struct {
++		name, auth, secret, url, safeURL string
++		hasSecret                        bool
++	}{
++		{"encoded HTTP", "http", "", "HTTP://user%40x:p%3Ass@[::1]:8080/r%2fgit?token=query&x=@#frag%2f", "HTTP://***@[::1]:8080/r%2fgit?token=query&x=@#frag%2f", true},
++		{"HTTPS token", "http", "", "https://fixture-at-token@example.invalid/r.git", "https://***@example.invalid/r.git", true},
++		{"empty userinfo", "http", "", "https://@example.invalid/r.git", "https://***@example.invalid/r.git", true},
++		{"query and fragment only", "http", "", "https://example.invalid/r@e.git?q=@#x@y", "https://example.invalid/r@e.git?q=@#x@y", false},
++		{"dedicated", "http", "fixture-dedicated", "https://example.invalid/r.git", "https://example.invalid/r.git", true},
++		{"SSH", "ssh", "", "ssh://git@example.invalid:22/r%2fgit?x=@#frag", "ssh://git@example.invalid:22/r%2fgit?x=@#frag", false},
++		{"SSH embedded password", "ssh", "", "ssh://git:fixture-ssh@example.invalid/r.git", "ssh://git:fixture-ssh@example.invalid/r.git", true},
++		{"bare git account", "ssh", "", "git@", "git@", false},
++		{"host SCP", "ssh", "", "example.invalid:r%2fgit?x=@#frag", "example.invalid:r%2fgit?x=@#frag", false},
++		{"user and host SCP", "ssh", "", "git@example.invalid:r.git?x=@#frag", "git@example.invalid:r.git?x=@#frag", false},
++	} {
++		g := models.Git{Id: primitive.NewObjectID(), AuthType: fixture.auth, Url: fixture.url, Password: fixture.secret, CurrentBranch: "trunk", AutoPull: true}
++		list := models.GitList{g}
++		for _, shape := range []struct {
++			name string
++			send func(*gin.Context)
++		}{
++			{"detail or write", func(c *gin.Context) { HandleSuccessWithData(c, &g) }},
++			{"list or all", func(c *gin.Context) { HandleSuccessWithListData(c, &list, 1) }},
++			{"batch write", func(c *gin.Context) { HandleSuccessWithData(c, list) }},
++			{"nested spider Git", func(c *gin.Context) { HandleSuccessWithData(c, bson.M{"git": gitResponse(&g)}) }},
++		} {
++			t.Run(fixture.name+"/"+shape.name, func(t *testing.T) {
++				w := httptest.NewRecorder()
++				c, _ := gin.CreateTestContext(w)
++				shape.send(c)
++				assertPublicGit(t, w.Body.String(), fixture.safeURL, fixture.hasSecret, fixture.secret)
++				if !strings.Contains(w.Body.String(), `"current_branch":"trunk"`) ||
++					!strings.Contains(w.Body.String(), `"auto_pull":true`) {
++					t.Fatalf("missing public fields: %s", w.Body.String())
++				}
++				if g.Url != fixture.url || g.Password != fixture.secret {
++					t.Fatal("response redaction changed the stored model")
++				}
++			})
++		}
++	}
++}
++
++type gitTestService struct {
++	interfaces.ModelBaseService
++	stored models.Git
++}
++
++func (s gitTestService) GetById(primitive.ObjectID) (interfaces.Model, error) {
++	return &s.stored, nil
++}
++
++func TestGitPutPreservesOrReplacesCredentials(t *testing.T) {
++	const (
++		clean       = "https://example.invalid/r%2fgit?token=query#fragment"
++		legacy      = "https://fixture-at-token@example.invalid/r%2fgit?token=query#fragment"
++		masked      = "https://***@example.invalid/r%2fgit?token=query#fragment"
++		oldPassword = "fixture-dedicated"
++	)
++	for _, tc := range []struct {
++		name, fields, oldSecret, url, password, visible string
++		hasSecret                                       bool
++	}{
++		{"omitted", "", oldPassword, legacy, oldPassword, masked, true},
++		{"blank secret", `,"secret":""`, oldPassword, legacy, oldPassword, masked, true},
++		{"masked echo alone", `,"url":"` + masked + `"`, "", legacy, "", masked, true},
++		{"rotate masked echo", `,"url":"` + masked + `","password":"fixture-new"`, oldPassword, clean, "fixture-new", clean, true},
++		{"clear masked echo", `,"url":"` + masked + `","clear_secret":true`, oldPassword, clean, "", clean, false},
++		{"change URL and keep secret", `,"url":"example.invalid:r.git"`, oldPassword, "example.invalid:r.git", oldPassword, "example.invalid:r.git", true},
++		{"rotate mixed credentials", `,"secret":"fixture-new"`, oldPassword, clean, "fixture-new", clean, true},
++		{"rotate legacy alone", `,"secret":"fixture-new"`, "", clean, "fixture-new", clean, true},
++		{"clear mixed credentials", `,"clear_secret":true`, oldPassword, clean, "", clean, false},
++		{"clear legacy alone", `,"clear_secret":true`, "", clean, "", clean, false},
++		{"rotate with replacement", `,"url":"http://user%40x:fixture-userinfo@new.invalid/r?token=query#fragment","secret":"fixture-new"`, oldPassword, "http://new.invalid/r?token=query#fragment", "fixture-new", "http://new.invalid/r?token=query#fragment", true},
++		{"clear with replacement", `,"url":"http://fixture-at-token@new.invalid/r","clear_secret":true`, oldPassword, "http://new.invalid/r", "", "http://new.invalid/r", false},
++		{"clear with SSH replacement", `,"url":"git@new.invalid:r%2fgit?x=@#frag","clear_secret":true`, oldPassword, "git@new.invalid:r%2fgit?x=@#frag", "", "git@new.invalid:r%2fgit?x=@#frag", false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			stored := models.Git{Id: primitive.NewObjectID(), Url: legacy, AuthType: "http", Username: "account", Password: tc.oldSecret, CurrentBranch: "trunk", AutoPull: true}
++			d := newGitController(gitTestService{stored: stored})
++			calls := 0
++			d.save = func(g *models.Git, _ interfaces.User, match bson.M) error {
++				calls++
++				expected := stored
++				expected.Url, expected.Password, expected.AutoPull = tc.url, tc.password, false
++				if *g != expected {
++					t.Fatal("partial update replaced an omitted setting or retained old credentials")
++				}
++				if match["url"] != legacy || match["current_branch"] != "trunk" || match["auto_pull"] != true {
++					t.Fatal("replacement can overwrite concurrent changes")
++				}
++				return nil
++			}
++			r := gin.New()
++			r.PUT("/gits/:id", d.Put)
++			w := httptest.NewRecorder()
++			r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/gits/"+stored.Id.Hex(), strings.NewReader(`{"auto_pull":false`+tc.fields+`}`)))
++			if w.Code != http.StatusOK || calls != 1 {
++				t.Fatalf("PUT status %d with %d writes", w.Code, calls)
++			}
++			assertPublicGit(t, w.Body.String(), tc.visible, tc.hasSecret, tc.oldSecret, "fixture-new", "fixture-userinfo", "fixture-at-token")
++		})
++	}
++}
++
++func TestGitPutErrorsAreSafe(t *testing.T) {
++	id := primitive.NewObjectID()
++	d := newGitController(gitTestService{stored: models.Git{Id: id}})
++	r := gin.New()
++	r.PUT("/gits/:id", d.Put)
++	for _, tc := range []struct {
++		body string
++		err  error
++		code int
++	}{
++		{`,"secret":{"fixture-secret":true}`, nil, http.StatusBadRequest},
++		{`,"secret":"fixture-secret","clear_secret":true`, nil, http.StatusBadRequest},
++		{`,"secret":"fixture-secret"`, mongo.ErrNoDocuments, http.StatusConflict},
++		{`,"secret":"fixture-secret"`, errors.New("fixture-secret"), http.StatusInternalServerError},
++	} {
++		calls := 0
++		d.save = func(*models.Git, interfaces.User, bson.M) error {
++			calls++
++			return tc.err
++		}
++		w := httptest.NewRecorder()
++		in := fmt.Sprintf(`{"_id":%q%s}`, id.Hex(), tc.body)
++		r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/gits/"+id.Hex(), strings.NewReader(in)))
++		if w.Code != tc.code || strings.Contains(w.Body.String(), "fixture-secret") || (tc.err == nil && calls != 0) {
++			t.Fatalf("unexpected response %d: %s", w.Code, w.Body.String())
++		}
++	}
++}
++
++func TestGitMongoPersistence(t *testing.T) {
++	uri := os.Getenv("COMMUNITY_TEST_MONGO_URI")
++	if uri == "" {
++		t.Skip("requires the private CI Mongo service")
++	}
++	const legacy = "https://fixture-at-token@example.invalid/r%2fgit?q=visible#frag"
++	const stripped = "https://example.invalid/r%2fgit?q=visible#frag"
++	dbName := "community_git_" + primitive.NewObjectID().Hex()
++	viper.Set("mongo.uri", uri)
++	viper.Set("mongo.db", dbName)
++	db := crawlabMongo.GetMongoDb(dbName)
++	ctx := context.Background()
++	t.Cleanup(func() {
++		if err := db.Drop(ctx); err != nil {
++			t.Error(err)
++		}
++		viper.Set("mongo.uri", nil)
++		viper.Set("mongo.db", nil)
++	})
++	gits := db.Collection(models.GetModelColName(interfaces.ModelIdGit))
++	d := newGitController(service.NewBaseService(interfaces.ModelIdGit))
++	r := gin.New()
++	r.GET("/gits/:id", d.Get)
++	r.GET("/gits", d.GetList)
++	r.POST("/gits", d.Post)
++	r.POST("/gits/batch", d.PostList)
++	r.PUT("/gits/:id", d.Put)
++	id := primitive.NewObjectID()
++	path := "/gits/" + id.Hex()
++	request := func(method, path, body string, want int) string {
++		t.Helper()
++		w := httptest.NewRecorder()
++		r.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
++		if w.Code != want {
++			t.Fatalf("%s returned %d: %s", method, w.Code, w.Body.String())
++		}
++		return w.Body.String()
++	}
++	checkStored := func(url, secret, branch string, autoPull bool) {
++		t.Helper()
++		var stored models.Git
++		if err := gits.FindOne(ctx, bson.M{"_id": id}).Decode(&stored); err != nil {
++			t.Fatal(err)
++		}
++		if stored.Url != url || stored.Password != secret || stored.CurrentBranch != branch || stored.AutoPull != autoPull {
++			t.Fatal("unexpected persisted settings")
++		}
++	}
++	// A pre-existing document without auto_pull exercises the legacy missing field.
++	if _, err := gits.InsertOne(ctx, bson.M{"_id": id, "url": legacy, "password": "fixture-old", "current_branch": "trunk"}); err != nil {
++		t.Fatal(err)
++	}
++	const masked = "https://***@example.invalid/r%2fgit?q=visible#frag"
++	assertPublicGit(t, request(http.MethodGet, "/gits?all=true", "", http.StatusOK), masked, true, "fixture-at-token", "fixture-old")
++	detail := request(http.MethodGet, path, "", http.StatusOK)
++	assertPublicGit(t, detail, masked, true, "fixture-at-token", "fixture-old")
++	// v0.6.3 PUTs the GET data as the whole form, plus any edited fields.
++	// The password key appears only if the legacy password input was edited.
++	var form struct {
++		Data struct {
++			publicGit
++			Password *string `json:"password,omitempty"`
++		} `json:"data"`
++	}
++	if err := json.Unmarshal([]byte(detail), &form); err != nil {
++		t.Fatal(err)
++	}
++	saveForm := func(want int) string {
++		t.Helper()
++		body, err := json.Marshal(form.Data)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return request(http.MethodPut, path, string(body), want)
++	}
++	form.Data.AutoPull = true
++	assertPublicGit(t, saveForm(http.StatusOK), masked, true, "fixture-at-token", "fixture-old")
++	checkStored(legacy, "fixture-old", "trunk", true)
++	blankPassword := ""
++	form.Data.Password = &blankPassword
++	form.Data.CurrentBranch = "topic"
++	assertPublicGit(t, saveForm(http.StatusOK), masked, true, "fixture-at-token", "fixture-old")
++	checkStored(legacy, "fixture-old", "topic", true)
++	// A rejected PUT must also leave the stored branch unchanged.
++	form.Data.CurrentBranch = "trunk"
++	const redactedURLError = "URL contains a redacted password; re-enter the URL or the credential"
++	for _, mismatch := range []struct{ name, url string }{
++		{"host", strings.Replace(masked, "example.invalid", "other.invalid", 1)},
++		{"path", strings.Replace(masked, "/r%2fgit", "/other.git", 1)},
++		{"query", strings.Replace(masked, "q=visible", "q=changed", 1)},
++		{"escape case", strings.Replace(masked, "%2f", "%2F", 1)},
++		{"scheme case", strings.Replace(masked, "https", "HTTPS", 1)},
++	} {
++		t.Logf("reject masked URL with changed %s", mismatch.name)
++		form.Data.Url = mismatch.url
++		if body := saveForm(http.StatusBadRequest); !strings.Contains(body, redactedURLError) {
++			t.Fatalf("missing redacted URL error: %s", body)
++		}
++		checkStored(legacy, "fixture-old", "topic", true)
++	}
++
++	rejected := primitive.NewObjectID()
++	validBatchItem := primitive.NewObjectID()
++	maskedCreate := fmt.Sprintf(`{"_id":%q,"url":%q,"password":"fixture-new"}`, rejected.Hex(), masked)
++	request(http.MethodPost, "/gits", maskedCreate, http.StatusBadRequest)
++	request(http.MethodPost, "/gits/batch", fmt.Sprintf(`[{"_id":%q,"url":%q},%s]`, validBatchItem.Hex(), stripped, maskedCreate), http.StatusBadRequest)
++	for _, rejectedID := range []primitive.ObjectID{rejected, validBatchItem} {
++		if err := gits.FindOne(ctx, bson.M{"_id": rejectedID}).Err(); err != mongo.ErrNoDocuments {
++			t.Fatalf("rejected create wrote a document or lookup failed: %v", err)
++		}
++	}
++	checkStored(legacy, "fixture-old", "topic", true)
++
++	form.Data.Url = masked
++	form.Data.Password = nil
++	openFormWithoutPassword := form
++	checkOpenForm := func(after, secret string) {
++		t.Helper()
++		// Save and Pull both call saveGit, which PUTs the same form object.
++		// This exercises the PUT before Pull without invoking the Git remote.
++		for _, action := range []string{"repeated Save", "Save before Pull"} {
++			t.Logf("%s after %s", action, after)
++			assertPublicGit(t, saveForm(http.StatusOK), stripped, secret != "", "fixture-at-token", "fixture-old", "fixture-new")
++			checkStored(stripped, secret, "trunk", true)
++		}
++	}
++	newPassword := "fixture-new"
++	form.Data.Password = &newPassword
++	assertPublicGit(t, saveForm(http.StatusOK), stripped, true, "fixture-at-token", "fixture-old", "fixture-new")
++	checkStored(stripped, "fixture-new", "trunk", true)
++	checkOpenForm("rotation from the open form", "fixture-new")
++
++	// Start the clear case with an embedded credential. The released form
++	// has no clear action, so clear by API while a form without a password edit is open.
++	request(http.MethodPut, path, fmt.Sprintf(`{"url":%q}`, legacy), http.StatusOK)
++	checkStored(legacy, "fixture-new", "trunk", true)
++	form = openFormWithoutPassword
++	request(http.MethodPut, path, `{"clear_secret":true}`, http.StatusOK)
++	checkStored(stripped, "", "trunk", true)
++	assertPublicGit(t, request(http.MethodGet, path, "", http.StatusOK), stripped, false, "fixture-old", "fixture-new")
++	checkOpenForm("direct API clear", "")
++
++	for _, remote := range []struct {
++		auth, raw, display, secret string
++	}{
++		{"http", "HTTP://fixture-replacement@new.invalid/r%2fgit", "HTTP://***@new.invalid/r%2fgit", "fixture-replacement"},
++		{"http", "https://user:***@new.invalid/r", "https://***@new.invalid/r", "user:***"},
++		{"http", "https://%2A%2A%2A@new.invalid/r", "https://***@new.invalid/r", "%2A%2A%2A"},
++		{"http", "https://new.invalid/path/***@repo", "https://new.invalid/path/***@repo", ""},
++		{"http", "https://new.invalid/r?q=***@example", "https://new.invalid/r?q=***@example", ""},
++		{"http", "https://new.invalid/r#***@fragment", "https://new.invalid/r#***@fragment", ""},
++		{"ssh", "git@new.invalid:path/***@repo", "git@new.invalid:path/***@repo", ""},
++		{"ssh", "ssh://***@new.invalid/r", "ssh://***@new.invalid/r", ""},
++		{"ssh", "git@new.invalid:r%2fgit?x=@#frag", "git@new.invalid:r%2fgit?x=@#frag", ""},
++		{"ssh", "ssh://git@new.invalid:22/r%2fgit?x=@#frag", "ssh://git@new.invalid:22/r%2fgit?x=@#frag", ""},
++		{"http", stripped, stripped, ""},
++	} {
++		form.Data.AuthType, form.Data.Url = remote.auth, remote.raw
++		assertPublicGit(t, saveForm(http.StatusOK), remote.display, remote.secret != "", remote.secret)
++		checkStored(remote.raw, "", "trunk", true)
++		form.Data.Url = remote.display
++		assertPublicGit(t, saveForm(http.StatusOK), remote.display, remote.secret != "", remote.secret)
++		checkStored(remote.raw, "", "trunk", true)
++	}
++
++	// A concurrent update between read and save must survive the stale replacement.
++	save := d.save
++	d.save = func(g *models.Git, user interfaces.User, match bson.M) error {
++		_, err := gits.UpdateOne(ctx, bson.M{"_id": id}, bson.M{"$set": bson.M{"current_branch": "newer"}})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return save(g, user, match)
++	}
++	request(http.MethodPut, path, `{"auto_pull":false}`, http.StatusConflict)
++	checkStored(stripped, "", "newer", true)
++	d.save = save
++
++	created := primitive.NewObjectID()
++	const literalCreateURL = "https://example.invalid/r?q=***@fragment"
++	assertPublicGit(t, request(http.MethodPost, "/gits", fmt.Sprintf(`{"_id":%q,"url":%q,"secret":"fixture-new"}`, created.Hex(), literalCreateURL), http.StatusOK), literalCreateURL, true, "fixture-new")
++	var added models.Git
++	if err := gits.FindOne(ctx, bson.M{"_id": created}).Decode(&added); err != nil || added.Url != literalCreateURL || added.Password != "fixture-new" {
++		t.Fatal("create did not persist the literal URL and dedicated secret", err)
++	}
++
++	// Reject the artifact write after the Git replacement has already committed.
++	if err := db.RunCommand(ctx, bson.D{{"collMod", interfaces.ModelColNameArtifact}, {"validator", bson.M{"blocked_in_fixture": true}}}).Err(); err != nil {
++		t.Fatal(err)
++	}
++	request(http.MethodPut, path, `{"auto_pull":false}`, http.StatusInternalServerError)
++	checkStored(stripped, "", "newer", false)
++	assertPublicGit(t, request(http.MethodGet, path, "", http.StatusOK), stripped, false)
++}
++
++func assertPublicGit(t *testing.T, body, safeURL string, hasSecret bool, secrets ...string) {
++	t.Helper()
++	for _, secret := range append(secrets, `"secret"`, `"password"`) {
++		if secret != "" && strings.Contains(body, secret) {
++			t.Fatalf("response contains a secret field or value: %s", body)
++		}
++	}
++	var value interface{}
++	if err := json.Unmarshal([]byte(body), &value); err != nil {
++		t.Fatal(err)
++	}
++	var findGit func(interface{}) map[string]interface{}
++	findGit = func(v interface{}) map[string]interface{} {
++		switch v := v.(type) {
++		case map[string]interface{}:
++			if _, ok := v["url"]; ok {
++				return v
++			}
++			for _, child := range v {
++				if g := findGit(child); g != nil {
++					return g
++				}
++			}
++		case []interface{}:
++			for _, child := range v {
++				if g := findGit(child); g != nil {
++					return g
++				}
++			}
++		}
++		return nil
++	}
++	if g := findGit(value); g["url"] != safeURL || g["has_secret"] != hasSecret {
++		t.Fatalf("unexpected public Git fields: %s", body)
++	}
++}
+diff --git a/controllers/init.go b/controllers/init.go
+index f62447a..b7e392f 100644
+--- a/controllers/init.go
++++ b/controllers/init.go
+@@ -28,7 +28,7 @@ func InitControllers() (err error) {
+ 	TokenController = newTokenController()
+ 	FilerController = NewActionControllerDelegate(ControllerIdFiler, getFilerActions())
+ 	PluginProxyController = NewActionControllerDelegate(ControllerIdPluginDo, getPluginProxyActions())
+-	GitController = NewListControllerDelegate(ControllerIdGit, modelSvc.GetBaseService(interfaces.ModelIdGit))
++	GitController = newGitController(modelSvc.GetBaseService(interfaces.ModelIdGit))
+ 	VersionController = NewActionControllerDelegate(ControllerIdVersion, getVersionActions())
+ 	I18nController = NewActionControllerDelegate(ControllerIdI18n, getI18nActions())
+ 	SystemInfoController = NewActionControllerDelegate(ControllerIdSystemInfo, getSystemInfoActions())
+diff --git a/controllers/spider.go b/controllers/spider.go
+index 7d5763c..e6b94df 100644
+--- a/controllers/spider.go
++++ b/controllers/spider.go
+@@ -342,20 +342,20 @@ func (ctx *spiderContext) getGit(c *gin.Context) {
+ 	// spider fs service
+ 	fsSvc, err := ctx.syncSvc.GetFsService(id)
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+ 	// sync from remote to workspace
+ 	if err := fsSvc.GetFsService().SyncToWorkspace(); err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+ 	// git client
+ 	gitClient, err := ctx._getGitClient(id, fsSvc)
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+@@ -368,14 +368,14 @@ func (ctx *spiderContext) getGit(c *gin.Context) {
+ 	// current branch
+ 	currentBranch, err := gitClient.GetCurrentBranch()
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+ 	// branches
+ 	branches, err := gitClient.GetBranches()
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 	if branches == nil || len(branches) == 0 && currentBranch != "" {
+@@ -385,21 +385,21 @@ func (ctx *spiderContext) getGit(c *gin.Context) {
+ 	// changes
+ 	changes, err := gitClient.GetStatus()
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+ 	// logs
+ 	logs, err := gitClient.GetLogsWithRefs()
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+ 	// ignore
+ 	ignore, err := ctx._getGitIgnore(fsSvc)
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+@@ -407,7 +407,7 @@ func (ctx *spiderContext) getGit(c *gin.Context) {
+ 	_git, err := ctx.modelSvc.GetGitById(id)
+ 	if err != nil {
+ 		if err.Error() != mongo2.ErrNoDocuments.Error() {
+-			HandleErrorInternalServerError(c, err)
++			HandleErrorInternalServerError(c, errGitOperation)
+ 			return
+ 		}
+ 	}
+@@ -419,7 +419,7 @@ func (ctx *spiderContext) getGit(c *gin.Context) {
+ 		"changes":        changes,
+ 		"logs":           logs,
+ 		"ignore":         ignore,
+-		"git":            _git,
++		"git":            gitResponse(_git),
+ 	}
+ 
+ 	HandleSuccessWithData(c, res)
+@@ -441,14 +441,14 @@ func (ctx *spiderContext) getGitRemoteRefs(c *gin.Context) {
+ 	// spider fs service
+ 	fsSvc, err := ctx.syncSvc.GetFsService(id)
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+ 	// git client
+ 	gitClient, err := ctx._getGitClient(id, fsSvc)
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+@@ -461,7 +461,7 @@ func (ctx *spiderContext) getGitRemoteRefs(c *gin.Context) {
+ 	// refs
+ 	refs, err := gitClient.GetRemoteRefs(remoteName)
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+@@ -485,14 +485,14 @@ func (ctx *spiderContext) gitCheckout(c *gin.Context) {
+ 	// spider fs service
+ 	fsSvc, err := ctx.syncSvc.GetFsService(id)
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+ 	// git client
+ 	gitClient, err := ctx._getGitClient(id, fsSvc)
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+@@ -508,7 +508,7 @@ func (ctx *spiderContext) gitCheckout(c *gin.Context) {
+ 		// by default current branch
+ 		branch, err = gitClient.GetCurrentBranch()
+ 		if err != nil {
+-			HandleErrorInternalServerError(c, err)
++			HandleErrorInternalServerError(c, errGitOperation)
+ 			return
+ 		}
+ 	} else {
+@@ -518,13 +518,13 @@ func (ctx *spiderContext) gitCheckout(c *gin.Context) {
+ 
+ 	// checkout
+ 	if err := ctx._gitCheckout(gitClient, constants.GitRemoteNameOrigin, branch); err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+ 	// sync to fs
+ 	if err := fsSvc.GetFsService().SyncToFs(interfaces.WithOnlyFromWorkspace()); err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+@@ -548,14 +548,14 @@ func (ctx *spiderContext) gitPull(c *gin.Context) {
+ 	// spider fs service
+ 	fsSvc, err := ctx.syncSvc.GetFsService(id)
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+ 	// git client
+ 	gitClient, err := ctx._getGitClient(id, fsSvc)
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+@@ -571,7 +571,7 @@ func (ctx *spiderContext) gitPull(c *gin.Context) {
+ 		// by default current branch
+ 		branch, err = gitClient.GetCurrentBranch()
+ 		if err != nil {
+-			HandleErrorInternalServerError(c, err)
++			HandleErrorInternalServerError(c, errGitOperation)
+ 			return
+ 		}
+ 	} else {
+@@ -581,13 +581,13 @@ func (ctx *spiderContext) gitPull(c *gin.Context) {
+ 
+ 	// attempt to pull with target branch
+ 	if err := ctx._gitPull(gitClient, constants.GitRemoteNameOrigin, branch); err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+ 	// sync to fs
+ 	if err := fsSvc.GetFsService().SyncToFs(interfaces.WithOnlyFromWorkspace()); err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+@@ -611,20 +611,20 @@ func (ctx *spiderContext) gitCommit(c *gin.Context) {
+ 	// spider fs service
+ 	fsSvc, err := ctx.syncSvc.GetFsService(id)
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+ 	// sync from remote to workspace
+ 	if err := fsSvc.GetFsService().SyncToWorkspace(); err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+ 	// git client
+ 	gitClient, err := ctx._getGitClient(id, fsSvc)
+ 	if err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+@@ -637,14 +637,14 @@ func (ctx *spiderContext) gitCommit(c *gin.Context) {
+ 	// add
+ 	for _, p := range payload.Paths {
+ 		if err := gitClient.Add(p); err != nil {
+-			HandleErrorInternalServerError(c, err)
++			HandleErrorInternalServerError(c, errGitOperation)
+ 			return
+ 		}
+ 	}
+ 
+ 	// commit
+ 	if err := gitClient.Commit(payload.CommitMessage); err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+@@ -652,7 +652,7 @@ func (ctx *spiderContext) gitCommit(c *gin.Context) {
+ 	if err := gitClient.Push(
+ 		vcs.WithRemoteNamePush(vcs.GitRemoteNameOrigin),
+ 	); err != nil {
+-		HandleErrorInternalServerError(c, err)
++		HandleErrorInternalServerError(c, errGitOperation)
+ 		return
+ 	}
+ 
+diff --git a/controllers/utils_http.go b/controllers/utils_http.go
+index 4333cb9..dc40163 100644
+--- a/controllers/utils_http.go
++++ b/controllers/utils_http.go
+@@ -58,7 +58,7 @@ func HandleSuccessWithData(c *gin.Context, data interface{}) {
+ 	c.AbortWithStatusJSON(http.StatusOK, entity.Response{
+ 		Status:  constants.HttpResponseStatusOk,
+ 		Message: constants.HttpResponseMessageSuccess,
+-		Data:    data,
++		Data:    redactGitResponse(data),
+ 	})
+ }
+ 
+@@ -66,7 +66,7 @@ func HandleSuccessWithListData(c *gin.Context, data interface{}, total int) {
+ 	c.AbortWithStatusJSON(http.StatusOK, entity.ListResponse{
+ 		Status:  constants.HttpResponseStatusOk,
+ 		Message: constants.HttpResponseMessageSuccess,
+-		Data:    data,
++		Data:    redactGitResponse(data),
+ 		Total:   total,
+ 	})
+ }
+diff --git a/models/delegate/model.go b/models/delegate/model.go
+index 127f23f..e09513b 100644
+--- a/models/delegate/model.go
++++ b/models/delegate/model.go
+@@ -122,6 +122,15 @@ func (d *ModelDelegate) Save() (err error) {
+ 	return d.do(interfaces.ModelDelegateMethodSave)
+ }
+ 
++// SaveMatching replaces a model only if the stored fields still match.
++func (d *ModelDelegate) SaveMatching(match bson.M) error {
++	if err := d.saveMatching(match); err != nil {
++		return err
++	}
++	go event.SendEvent(GetEventName(d, interfaces.ModelDelegateMethodSave), d.doc)
++	return nil
++}
++
+ // Delete model
+ func (d *ModelDelegate) Delete() (err error) {
+ 	return d.do(interfaces.ModelDelegateMethodDelete)
+@@ -197,7 +206,11 @@ func (d *ModelDelegate) add() (err error) {
+ }
+ 
+ // save model
+-func (d *ModelDelegate) save() (err error) {
++func (d *ModelDelegate) save() error {
++	return d.saveMatching(nil)
++}
++
++func (d *ModelDelegate) saveMatching(match bson.M) (err error) {
+ 	// validate
+ 	if d.doc == nil || d.doc.GetId().IsZero() {
+ 		return trace.TraceError(errors.ErrMissingValue)
+@@ -222,8 +235,19 @@ func (d *ModelDelegate) save() (err error) {
+ 	}
+ 
+ 	// replace
+-	if err := col.ReplaceId(d.doc.GetId(), d.doc); err != nil {
+-		return trace.TraceError(err)
++	if match == nil {
++		if err := col.ReplaceId(d.doc.GetId(), d.doc); err != nil {
++			return trace.TraceError(err)
++		}
++	} else {
++		match["_id"] = d.doc.GetId()
++		result, err := col.GetCollection().ReplaceOne(col.GetContext(), match, d.doc)
++		if err != nil {
++			return trace.TraceError(err)
++		}
++		if result.MatchedCount == 0 {
++			return mongo2.ErrNoDocuments
++		}
+ 	}
+ 
+ 	// upsert artifact
